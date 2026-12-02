@@ -6,13 +6,19 @@
  * seconde ALNavigation.getMetricalMap() et getRobotPositionInMap(), puis dessine
  * la grille, le trajet et la pose de Pepper dans un <canvas>.
  *
+ * Un appui sur la carte définit la cible B (publiée dans ALMemory sous
+ * "PepperMap/Target" pour que pepper_navigation.py --tablet l'enregistre) ;
+ * le bouton "Aller ici" envoie la cible à --tablet (commande "go"), "Stop" arrête le robot.
+ * "Rescan" (double appui) envoie une commande à pepper_navigation.py --tablet via
+ * l'événement ALMemory "PepperMap/Command" ; le script répond via setBusy / setInfo / navDone.
+ *
  * Webview Android 5.1 : ES5 uniquement (pas de let/const, pas de fonctions fléchées).
  * Les marqueurs __XXX__ sont remplacés côté Python avant l'injection.
  */
 (function () {
   var QIJS = '__QIJS__';
   var HOST = '__HOST__';
-  var POINT_A = __POINT_A__;
+  var CLOSE_URL = '__CLOSE_URL__';   // page affichée quand on ferme la carte
   var POINT_B = __POINT_B__;
   // En exploration, NAOqi ne renvoie la nouvelle carte qu'à la fin d'explore() :
   // jusque-là getMetricalMap() redonne l'ancienne, qu'on affiche en transparence.
@@ -24,7 +30,16 @@
   if (window.__pepperLiveMap) { window.__pepperLiveMap.stop(); }
 
   var running = true;
-  var nav = null, tabletSvc = null;
+  var nav = null, memory = null;
+  var geo = null;            // géométrie du dernier dessin (pour convertir un appui en mètres)
+  var moving = false;        // navigation vers la cible en cours
+  var targetChosen = false;  // une cible a été choisie sur la tablette
+  var localized = false;     // la localisation tourne (lancée par pepper_navigation.py --tablet)
+  var busy = false;          // une commande (rescan) est en cours côté script
+  var scriptReady = false;   // pepper_navigation.py --tablet est à l'écoute des commandes
+  // Battement de cœur : --tablet réécrit "PepperMap/ScriptAlive" chaque seconde dans ALMemory.
+  var lastAlive = null, aliveMisses = 99;
+  var navMsg = '';           // message de navigation affiché dans le bandeau
   var lastMap = null, lastPose = null, trail = [];
   var lastUpdate = null, statusMsg = 'Connexion à Pepper...';
   var staleSig = null, stale = false;   // signature de l'ancienne carte (mode exploration)
@@ -55,6 +70,28 @@
       'text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.6);z-index:9999';
   b.appendChild(btn);
 
+  function bigButton(label, bg) {
+    var d = document.createElement('div');
+    d.textContent = label;
+    d.style.cssText = 'position:fixed;bottom:24px;left:50%;width:280px;margin-left:-140px;height:84px;' +
+        'border-radius:42px;background:' + bg + ';color:#fff;font:bold 34px/84px sans-serif;' +
+        'text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.6);z-index:9999;display:none';
+    b.appendChild(d);
+    return d;
+  }
+  function sideButton(label, top, bg) {
+    var d = document.createElement('div');
+    d.textContent = label;
+    d.style.cssText = 'position:fixed;top:' + top + 'px;left:16px;width:190px;height:64px;' +
+        'border-radius:32px;background:' + bg + ';color:#fff;font:bold 26px/64px sans-serif;' +
+        'text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.6);z-index:9999;display:none';
+    b.appendChild(d);
+    return d;
+  }
+  var rescanBtn = sideButton('Rescan', HEADER_H + 16, 'rgba(60,110,200,0.95)');
+  var goBtn = bigButton('Aller ici', 'rgba(40,170,60,0.95)');
+  var stopBtn = bigButton('Stop', 'rgba(220,40,40,0.95)');
+
   function resize() {
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight - HEADER_H;
@@ -75,17 +112,26 @@
       txt += ' · Pepper (' + lastPose[0].toFixed(2) + ' m, ' + lastPose[1].toFixed(2) + ' m)';
     }
     if (stale) { txt += ' · exploration : carte mise à jour à la fin'; }
+    if (!localized && !EXPLORING && nav) { txt += ' · Pepper non localisé : lance --tablet'; }
+    else if (!scriptReady && nav && memory && aliveMisses >= 4) { txt += ' · --tablet arrêté'; }
+    if (navMsg) { txt += ' · ' + navMsg; }
     if (statusMsg) { txt += ' · ' + statusMsg; }
     header.textContent = txt;
   }
 
+  // Stockage NAOqi (vérifié avec les lasers) : la grille est rangée par x, pas par ligne
+  // d'image -> valeur de la cellule (xi, yi) = data[xi * width + yi], avec
+  // xi = (x - origin_x) / mpp (vers la droite) et yi = (origin_y - y) / mpp (vers le bas).
+  function cellValue(m, xi, yi) { return m.data[xi * m.w + yi]; }
+
   function fillGrid(m) {
-    var w = m.w, h = m.h, data = m.data;
-    grid.width = w; grid.height = h;
-    var img = gctx.createImageData(w, h);
+    var nx = m.nx, ny = m.ny;
+    grid.width = nx; grid.height = ny;
+    var img = gctx.createImageData(nx, ny);
     var px = img.data;
-    for (var i = 0; i < w * h; i++) {
-      var v = data[i], r, g, bl;
+    for (var i = 0; i < nx * ny; i++) {
+      var xi = i % nx, yi = Math.floor(i / nx);       // pixel (colonne xi, ligne yi)
+      var v = cellValue(m, xi, yi), r, g, bl;
       if (v === 50 || v < 0 || v > 100) { r = 40; g = 45; bl = 55; }        // inconnu
       else if (v >= 60) { r = 230; g = 40; bl = 40; }                         // obstacle
       else { var c = Math.round(255 - v * 2.55); r = c; g = c; bl = c; }      // libre
@@ -102,14 +148,15 @@
     var m = lastMap;
     if (!m) { return; }
 
-    var scale = Math.min(canvas.width / m.w, canvas.height / m.h);
-    var offX = (canvas.width - m.w * scale) / 2;
-    var offY = (canvas.height - m.h * scale) / 2;
+    var scale = Math.min(canvas.width / m.nx, canvas.height / m.ny);
+    var offX = (canvas.width - m.nx * scale) / 2;
+    var offY = (canvas.height - m.ny * scale) / 2;
+    geo = { scale: scale, offX: offX, offY: offY, m: m };
 
     ctx.imageSmoothingEnabled = false;
     ctx.webkitImageSmoothingEnabled = false;
     ctx.globalAlpha = stale ? 0.3 : 1.0;
-    ctx.drawImage(grid, offX, offY, m.w * scale, m.h * scale);
+    ctx.drawImage(grid, offX, offY, m.nx * scale, m.ny * scale);
     ctx.globalAlpha = 1.0;
 
     // Origine NAOqi = coin haut-gauche : x vers la droite, y vers le haut.
@@ -122,11 +169,11 @@
     ctx.lineWidth = 1;
     var step = scale / m.mpp;
     if (step > 12) {
-      for (var gx = offX; gx <= offX + m.w * scale + 0.5; gx += step) {
-        ctx.beginPath(); ctx.moveTo(gx, offY); ctx.lineTo(gx, offY + m.h * scale); ctx.stroke();
+      for (var gx = offX; gx <= offX + m.nx * scale + 0.5; gx += step) {
+        ctx.beginPath(); ctx.moveTo(gx, offY); ctx.lineTo(gx, offY + m.ny * scale); ctx.stroke();
       }
-      for (var gy = offY; gy <= offY + m.h * scale + 0.5; gy += step) {
-        ctx.beginPath(); ctx.moveTo(offX, gy); ctx.lineTo(offX + m.w * scale, gy); ctx.stroke();
+      for (var gy = offY; gy <= offY + m.ny * scale + 0.5; gy += step) {
+        ctx.beginPath(); ctx.moveTo(offX, gy); ctx.lineTo(offX + m.nx * scale, gy); ctx.stroke();
       }
     }
 
@@ -164,7 +211,6 @@
       ctx.fillText(label, p[0] + 20, p[1] - 10);
     }
 
-    marker(POINT_A, '#50dc28', 'A');
     marker(POINT_B, '#ff3c3c', 'B');
     if (lastPose) { marker(lastPose, '#00c8ff', 'Pepper'); }
   }
@@ -173,6 +219,8 @@
   function onMap(r) {
     // r = [mpp, width, height, [origin_x, origin_y], data]
     lastMap = { mpp: r[0], w: r[1], h: r[2], ox: r[3][0], oy: r[3][1], data: r[4] };
+    lastMap.nx = lastMap.h;   // nb de cellules en x (data rangé par x : xi * width + yi)
+    lastMap.ny = lastMap.w;   // nb de cellules en y
     if (EXPLORING) {
       var k = countKnown(lastMap.data);
       var sig = [lastMap.w, lastMap.h, lastMap.ox, lastMap.oy, k[0], k[1]].join(',');
@@ -185,6 +233,7 @@
 
   function onPose(r) {
     if (!r || !r[0] || r[0].length !== 3) { return; }
+    localized = true;
     var p = r[0];
     lastPose = p;
     var last = trail.length ? trail[trail.length - 1] : null;
@@ -194,9 +243,20 @@
     }
   }
 
+  function onAlive(v) {
+    if (v !== null && v !== undefined && v !== lastAlive) { lastAlive = v; aliveMisses = 0; }
+    else { aliveMisses++; }
+    var ready = aliveMisses < 4;
+    if (!ready && (busy || moving)) {
+      busy = false; moving = false; navMsg = 'Pas de réponse : lance pepper_navigation.py --tablet';
+    }
+    if (ready !== scriptReady) { scriptReady = ready; }
+    updateButtons();
+  }
+
   function poll() {
     if (!running) { return; }
-    var pending = 2;
+    var pending = 3;
     function done() {
       pending--;
       if (pending === 0) {
@@ -207,13 +267,20 @@
     }
     nav.getMetricalMap().then(function (r) { onMap(r); statusMsg = ''; done(); },
                               function (e) { statusMsg = 'pas de carte'; done(); });
-    nav.getRobotPositionInMap().then(function (r) { onPose(r); done(); },
-                                     function (e) { done(); });
+    if (memory) {
+      memory.getData('PepperMap/ScriptAlive').then(function (v) { onAlive(v); done(); },
+                                                   function () { onAlive(null); done(); });
+    } else { done(); }
+    nav.getRobotPositionInMap().then(function (r) { onPose(r); updateButtons(); done(); },
+                                     function (e) {
+                                       // "The robot is not localized" : pas de pose fiable, pas de navigation
+                                       localized = false; lastPose = null; updateButtons(); done();
+                                     });
   }
 
   function connect() {
     QiSession(function (session) {
-      session.service('ALTabletService').then(function (t) { tabletSvc = t; });
+      session.service('ALMemory').then(function (mem) { memory = mem; });
       session.service('ALNavigation').then(function (n) {
         nav = n; statusMsg = ''; poll();
       }, function () { statusMsg = 'ALNavigation indisponible'; draw(); });
@@ -223,6 +290,72 @@
   }
 
   function stop() { running = false; }
+
+  // ---------- Choix de la cible et navigation ----------
+  function updateButtons() {
+    goBtn.style.display = (!moving && !busy && targetChosen && localized && scriptReady) ? 'block' : 'none';
+    // Rescan : seulement si le script --tablet écoute (battement de cœur reçu)
+    rescanBtn.style.display = (scriptReady && !moving && !busy) ? 'block' : 'none';
+    stopBtn.style.display = moving ? 'block' : 'none';
+  }
+
+  canvas.onclick = function (ev) {
+    if (!geo || moving || stale || busy) { return; }
+    var r = canvas.getBoundingClientRect();
+    var cx = ev.clientX - r.left, cy = ev.clientY - r.top;
+    var m = geo.m;
+    var gx = (cx - geo.offX) / geo.scale, gy = (cy - geo.offY) / geo.scale;   // en cellules
+    if (gx < 0 || gy < 0 || gx >= m.nx || gy >= m.ny) { return; }             // hors carte
+    var x = m.ox + gx * m.mpp, y = m.oy - gy * m.mpp;
+    POINT_B = [x, y, 0.0];
+    var cell = cellValue(m, Math.floor(gx), Math.floor(gy));
+    navMsg = 'Cible (' + x.toFixed(2) + ' m, ' + y.toFixed(2) + ' m)' +
+             (cell >= 60 && cell <= 100 ? ' : obstacle !' : (cell === 50 ? ' : zone inconnue' : ''));
+    targetChosen = true;
+    if (memory) { memory.raiseEvent('PepperMap/Target', POINT_B); }
+    updateButtons();
+    draw();
+  };
+
+  // "Aller ici" : la cible est envoyée à pepper_navigation.py --tablet, qui appelle
+  // navigateToInMap depuis Python. (Appelé directement depuis ce JS, NAOqi recevait la liste
+  // [x, y] mal convertie en [f] et partait toujours vers (0, 0).) Le script répond par navDone().
+  goBtn.onclick = function () {
+    if (!nav || moving || !scriptReady) { return; }
+    moving = true;
+    navMsg = 'En route vers (' + POINT_B[0].toFixed(2) + ', ' + POINT_B[1].toFixed(2) + ')...';
+    updateButtons(); draw();
+    sendCommand(['go', POINT_B[0], POINT_B[1]]);
+  };
+
+  // ---------- Commandes vers pepper_navigation.py --tablet ----------
+  function sendCommand(cmd) {
+    if (memory) { memory.raiseEvent('PepperMap/Command', cmd); }
+  }
+
+  // Double appui : le 1er arme le bouton ("Confirmer ?"), le 2e dans les 4 s envoie la commande.
+  function confirmButton(btnEl, label, onConfirm) {
+    var armed = null;
+    btnEl.onclick = function () {
+      if (armed) {
+        clearTimeout(armed); armed = null; btnEl.textContent = label;
+        onConfirm();
+      } else {
+        btnEl.textContent = 'Confirmer ?';
+        armed = setTimeout(function () { armed = null; btnEl.textContent = label; }, 4000);
+      }
+    };
+  }
+  confirmButton(rescanBtn, 'Rescan', function () {
+    navMsg = 'Rescan demandé...'; busy = true; updateButtons(); draw();
+    sendCommand('rescan');
+  });
+
+  stopBtn.onclick = function () {
+    if (nav) { nav.stopNavigateTo(); }
+    navMsg = 'Arrêt demandé';
+    draw();
+  };
 
   function countKnown(data) {   // nb de cellules libres / obstacles (diagnostic)
     var free = 0, occ = 0;
@@ -234,20 +367,37 @@
 
   btn.onclick = function () {
     btn.style.background = 'rgba(120,20,20,0.9)';
+    if (moving && nav) { nav.stopNavigateTo(); }
     stop();
-    if (tabletSvc) { tabletSvc.hideWebview(); } else { b.innerHTML = ''; }
+    // Retour à la page web du robot (paramètres de Pepper) servie par son serveur interne
+    window.location.href = CLOSE_URL;
   };
 
   // state() : diagnostic lisible depuis le PC via executeJS + ALTabletBinding.raiseEvent
   window.__pepperLiveMap = {
     stop: stop,
+    // Appels faits par pepper_navigation.py --tablet (ALTabletService.executeJS)
+    setInfo: function (msg) { navMsg = msg; draw(); },
+    setBusy: function (on) { busy = !!on; updateButtons(); draw(); },
+    navDone: function (code, msg) {   // fin du trajet lancé par "Aller ici" (code 0 = atteinte)
+      moving = false;
+      if (code === 0) { targetChosen = false; }
+      navMsg = msg || ((code === 0) ? 'Arrivé à la cible' : 'Cible non atteinte (code ' + code + ')');
+      updateButtons(); draw();
+    },
+    setExploring: function () {   // nouvelle exploration : ancienne carte en transparence, trajet effacé
+      EXPLORING = true; staleSig = null; stale = false; trail = []; targetChosen = false;
+      updateButtons(); draw();
+    },
     state: function () {
       return {
         running: running, connected: !!nav, status: statusMsg, stale: stale,
         updated: lastUpdate ? lastUpdate.getTime() : null,
         map: lastMap ? [lastMap.w, lastMap.h, lastMap.ox, lastMap.oy] : null,
         known: lastMap ? countKnown(lastMap.data) : null,
-        pose: lastPose, trail: trail.length
+        pose: lastPose, trail: trail.length,
+        target: POINT_B, moving: moving, localized: localized, busy: busy, scriptReady: scriptReady,
+        navMsg: navMsg, geo: geo ? [geo.scale, geo.offX, geo.offY] : null
       };
     }
   };

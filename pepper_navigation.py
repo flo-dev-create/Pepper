@@ -3,7 +3,9 @@
 
 import argparse
 import json
+import math
 import os
+import signal
 import sys
 import time
 from naoqi import ALProxy
@@ -15,6 +17,13 @@ ROBOT_PORT = 9559
 # (chemin absolu : le script marche quel que soit le dossier courant)
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_config.json")
 MIN_BATTERY = 20  # % en dessous duquel on déconseille l'exploration
+
+# Distances de sécurité de ALMotion (défaut NAOqi : 0.40 m devant / 0.10 m sur les côtés).
+# Réduites pour pouvoir circuler dans un espace étroit ; la protection anticollision
+# reste active. Les valeurs d'origine sont restaurées à la fin du script.
+SAFETY_ORTHOGONAL = 0.15
+SAFETY_TANGENTIAL = 0.05
+GOAL_TOLERANCE = 0.30  # m : distance à la cible en dessous de laquelle le trajet est réussi
 
 
 def load_config():
@@ -52,6 +61,26 @@ def check_can_move(memory):
         print("[ERR] Pepper est branché ou sa trappe de charge est ouverte : roues bloquées par NAOqi.")
         print("      Débranche le câble, referme la trappe de charge (dos du robot), puis relance.")
         sys.exit(1)
+
+
+def stop_explorer(navigation):
+    """Arrête localisation et exploration en cours : sinon loadExploration() est refusé
+    ("Cannot load exploration because explorer is running")."""
+    for stop in (navigation.stopLocalization, navigation.stopExploration):
+        try:
+            stop()
+        except Exception:
+            pass
+
+
+def set_safety_distances(motion, orthogonal, tangential):
+    """Applique les distances de sécurité et renvoie les anciennes valeurs (pour les restaurer)."""
+    old = (motion.getOrthogonalSecurityDistance(), motion.getTangentialSecurityDistance())
+    motion.setOrthogonalSecurityDistance(float(orthogonal))
+    motion.setTangentialSecurityDistance(float(tangential))
+    print("[INFO] Distance de sécurité : %.2f m devant, %.2f m sur les côtés (avant : %.2f / %.2f)" % (
+        motion.getOrthogonalSecurityDistance(), motion.getTangentialSecurityDistance(), old[0], old[1]))
+    return old
 
 
 def prepare_robot(motion, posture, life, awareness):
@@ -160,7 +189,7 @@ def record_point_b(navigation, motion, tts):
         sys.exit(1)
 
     print("\n[CALIBRATION] Chargement de la carte : %s" % cfg["map_path"])
-    navigation.stopLocalization()
+    stop_explorer(navigation)
     navigation.loadExploration(str(cfg["map_path"]))
     navigation.guessPoseFromOdometry([0.0, 0.0, 0.0])
     navigation.startLocalization()
@@ -206,6 +235,7 @@ def go_a_to_b(navigation, tts, tablet, target_override=None):
         navigation.stopLocalization()
     except Exception:
         pass
+    stop_explorer(navigation)
 
     navigation.loadExploration(str(map_path))
     navigation.startLocalization()
@@ -245,17 +275,207 @@ def go_a_to_b(navigation, tts, tablet, target_override=None):
     navigation.stopLocalization()
 
 
+def page_js(tablet, call):
+    """Appelle une fonction de la page live de la tablette (window.__pepperLiveMap.<call>)."""
+    try:
+        tablet.executeJS("window.__pepperLiveMap && window.__pepperLiveMap.%s;" % call)
+    except Exception as e:
+        print("[WARN] Page tablette injoignable : %s" % e)
+
+
+def tablet_rescan(navigation, tts, tablet, memory, radius):
+    """Bouton "Rescan" : nouvelle exploration depuis la position actuelle de Pepper."""
+    page_js(tablet, "setBusy(true)")
+    if robot_is_plugged(memory):
+        print("[TABLETTE] Rescan refusé : Pepper branché ou trappe de charge ouverte.")
+        page_js(tablet, "setInfo('Rescan impossible : Pepper branché ou trappe ouverte')")
+        page_js(tablet, "setBusy(false)")
+        return
+
+    print("\n[TABLETTE] Rescan : exploration sur un rayon de %.1f m depuis la position actuelle..." % radius)
+    page_js(tablet, "setExploring()")
+    page_js(tablet, "setInfo('Rescan en cours...')")
+    tts.say("Je refais la carte. Écartez-vous s'il vous plaît.")
+    try:
+        navigation.stopLocalization()
+    except Exception:
+        pass
+
+    error_code = navigation.explore(float(radius))
+    if error_code != 0:
+        print("[WARN] Code retour exploration : %s" % error_code)
+    nb_poses = len(navigation.getExplorationPath())
+    map_path = navigation.saveExploration()
+    print("[TABLETTE] Nouvelle carte (%d poses) : %s" % (nb_poses, map_path))
+
+    cfg = load_config()
+    cfg["map_path"] = map_path
+    save_config(cfg)
+    # Après explore(), Pepper connaît sa position dans la nouvelle carte : on enchaîne
+    # directement sur la localisation, sans le ramener nulle part.
+    navigation.startLocalization()
+    page_js(tablet, "setInfo('Nouvelle carte prête : touche la carte pour choisir la cible')")
+    page_js(tablet, "setBusy(false)")
+    tts.say("Nouvelle carte enregistrée.")
+    save_map_png(navigation)
+
+
+def _fmt_pose(pose):
+    return "(%s)" % ", ".join("%.2f" % float(v) for v in pose) if pose else "?"
+
+
+def tablet_go(navigation, tablet, target):
+    """Bouton "Aller ici" : navigation vers la cible choisie sur la tablette (appel depuis Python,
+    qui transmet bien les flottants à navigateToInMap, contrairement à l'appel JS)."""
+    tx, ty = float(target[0]), float(target[1])
+    try:
+        start = navigation.getRobotPositionInMap()[0]
+    except Exception:
+        start = None
+    # navigateToInMap doit recevoir [x, y, theta] : avec [x, y] seulement, NAOqi ne va pas
+    # vers la cible (il bouge à peine ou part vers l'origine). Theta = direction du trajet.
+    theta = math.atan2(ty - start[1], tx - start[0]) if start else 0.0
+    target = [tx, ty, theta]
+    print("[TABLETTE] Départ vers (%.2f, %.2f, %.2f)..." % tuple(target))
+    try:
+        code = navigation.navigateToInMap(target)
+    except Exception as e:
+        msg = str(e).strip().splitlines()[-1][:60]
+        print("[TABLETTE] Erreur navigation : %s" % msg)
+        page_js(tablet, "navDone(-1, %s)" % json.dumps("Erreur navigation : " + msg))
+        return
+    try:
+        end, unc = navigation.getRobotPositionInMap()[:2]
+    except Exception:
+        end, unc = None, None
+    # Succès seulement si Pepper est vraiment près de la cible (NAOqi peut répondre 0 sans bouger).
+    dist = math.hypot(end[0] - tx, end[1] - ty) if end else None
+    reached = (code == 0 and dist is not None and dist < GOAL_TOLERANCE)
+    print("[TABLETTE] Trajet %s : départ %s -> cible %s, arrivée %s (à %s m), incertitude %s" % (
+        "OK" if reached else "ÉCHEC (code %s)" % code,
+        _fmt_pose(start), _fmt_pose(target), _fmt_pose(end),
+        "%.2f" % dist if dist is not None else "?", _fmt_pose(unc)))
+    if reached:
+        page_js(tablet, "navDone(0)")
+    else:
+        msg = "Cible non atteinte (code %s, à %s m)" % (code, "%.2f" % dist if dist is not None else "?")
+        page_js(tablet, "navDone(%d, %s)" % (int(code) or 1, json.dumps(msg)))
+
+
+def start_heartbeat():
+    """Écrit un compteur dans ALMemory chaque seconde (fil séparé, continue pendant explore()) :
+    la page tablette n'affiche Rescan que si ce battement de cœur est reçu."""
+    import threading
+
+    def beat():
+        mem = ALProxy("ALMemory", ROBOT_IP, ROBOT_PORT)   # proxy propre à ce fil
+        n = 0
+        while True:
+            n += 1
+            try:
+                mem.insertData("PepperMap/ScriptAlive", n)
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+    t = threading.Thread(target=beat)
+    t.daemon = True   # s'arrête avec le script
+    t.start()
+
+
+def tablet_mode(navigation, tts, tablet, memory, radius):
+    """Navigation pilotée depuis la tablette : un appui sur la carte choisit la cible,
+    "Aller ici" y envoie Pepper. Chaque cible choisie est enregistrée comme Point B.
+    Bouton "Rescan" : nouvelle carte depuis la position actuelle."""
+    import qi
+    import Queue
+
+    cfg = load_config()
+    map_path = cfg.get("map_path")
+    if not map_path:
+        print("[ERR] Aucune carte enregistrée. Lance d'abord : python2 pepper_navigation.py --map")
+        sys.exit(1)
+    print("\n[TABLETTE] Chargement de la carte : %s" % map_path)
+    stop_explorer(navigation)
+    navigation.loadExploration(str(map_path))
+    navigation.startLocalization()
+    # Localisation sans point A : on part de l'origine de la carte (là où le dernier scan a
+    # démarré) et NAOqi se recale sur ce que voient les lasers. Si l'incertitude reste grande,
+    # le plus fiable est de faire "Rescan" depuis la tablette.
+    navigation.relocalizeInMap([0.0, 0.0, 0.0])
+    time.sleep(3.0)
+    pose, unc = navigation.getRobotPositionInMap()[:2]
+    print("[TABLETTE] Position estimée : (%.2f, %.2f, %.2f), incertitude (%.2f, %.2f, %.2f)" % (
+        tuple(pose) + tuple(unc[:3])))
+    if max(unc[:2]) > 0.3:
+        print("[WARN] Localisation peu fiable : fais \"Rescan\" sur la tablette avant de choisir une cible.")
+
+    # Écoute des cibles choisies sur la tablette (publiées dans ALMemory par la page)
+    session = qi.Session()
+    session.connect("tcp://%s:%d" % (ROBOT_IP, ROBOT_PORT))
+    subscriber = session.service("ALMemory").subscriber("PepperMap/Target")
+
+    def on_target(value):
+        try:
+            target = [float(v) for v in value][:3]
+            cfg_now = load_config()
+            cfg_now["point_b"] = target
+            save_config(cfg_now)
+            print("[TABLETTE] Nouvelle cible : X=%.2fm, Y=%.2fm (enregistrée comme Point B)" % (
+                target[0], target[1]))
+        except Exception as e:
+            print("[WARN] Cible invalide reçue de la tablette : %s (%s)" % (value, e))
+
+    subscriber.signal.connect(on_target)
+
+    # Commandes des boutons "Aller ici" / "Rescan" : traitées dans la boucle principale
+    # (explore() est long et ne doit pas bloquer le thread des événements NAOqi).
+    commands = Queue.Queue()
+    cmd_subscriber = session.service("ALMemory").subscriber("PepperMap/Command")
+    cmd_subscriber.signal.connect(commands.put)
+
+    start_heartbeat()                   # active le bouton Rescan sur la page
+    show_live_map(tablet, cfg)
+    tts.say("Touchez la carte sur ma tablette pour choisir où je dois aller.")
+    print("[TABLETTE] Touche la carte pour choisir la cible, puis \"Aller ici\".")
+    print("[TABLETTE] Bouton \"Rescan\" (double appui) pour refaire la carte.")
+    print("[TABLETTE] Ctrl+C pour quitter (arrête la navigation et la localisation).")
+    while True:
+        try:
+            cmd = commands.get(timeout=1.0)
+        except Queue.Empty:
+            continue
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "go":
+            tablet_go(navigation, tablet, cmd[1:3])
+        elif cmd == "rescan":
+            tablet_rescan(navigation, tts, tablet, memory, radius)
+        else:
+            print("[WARN] Commande tablette inconnue : %s" % cmd)
+
+
+def _sigterm_as_interrupt(signum, frame):
+    """Un `kill` (SIGTERM) déclenche le même arrêt propre que Ctrl+C."""
+    raise KeyboardInterrupt
+
+
 def main():
+    signal.signal(signal.SIGTERM, _sigterm_as_interrupt)
+
     parser = argparse.ArgumentParser(description="Cartographie SLAM et Navigation A -> B sur Pepper")
     parser.add_argument("--map", action="store_true", help="Générer une nouvelle carte autour du Point A")
     parser.add_argument("--radius", type=float, default=2.0, help="Rayon d'exploration en mètres (défaut: 2.0)")
     parser.add_argument("--record-b", action="store_true", help="Enregistrer le Point B en poussant le robot")
     parser.add_argument("--go", action="store_true", help="Aller du Point A au Point B enregistré")
+    parser.add_argument("--tablet", action="store_true",
+                        help="Choisir la cible en touchant la carte sur la tablette de Pepper")
+    parser.add_argument("--safety", type=float, default=SAFETY_ORTHOGONAL, metavar="M",
+                        help="Distance de sécurité devant le robot en mètres (défaut: %.2f, NAOqi: 0.40)"
+                             % SAFETY_ORTHOGONAL)
     parser.add_argument("--coords", nargs=3, type=float, metavar=("X", "Y", "THETA"),
                         help="Spécifier manuellement les coordonnées du Point B (ex: --coords 1.5 0.5 0.0)")
     args = parser.parse_args()
 
-    if not (args.map or args.record_b or args.go):
+    if not (args.map or args.record_b or args.go or args.tablet):
         parser.print_help()
         sys.exit(0)
 
@@ -280,8 +500,10 @@ def main():
     except Exception as e:
         print("[WARN] Impossible de passer la voix en français : %s" % e)
 
+    old_safety = None
     try:
         prepare_robot(motion, posture, life, awareness)
+        old_safety = set_safety_distances(motion, args.safety, min(SAFETY_TANGENTIAL, args.safety))
 
         if args.map:
             run_mapping(navigation, motion, posture, tts, tablet, battery, args.radius)
@@ -289,16 +511,26 @@ def main():
             record_point_b(navigation, motion, tts)
         elif args.go:
             go_a_to_b(navigation, tts, tablet, target_override=args.coords)
+        elif args.tablet:
+            tablet_mode(navigation, tts, tablet, memory, args.radius)
 
     except KeyboardInterrupt:
         print("\n[STOP] Interruption d'urgence demandée !")
-        for stop in (navigation.stopExploration, navigation.stopLocalization, motion.stopMove):
+        for stop in (navigation.stopNavigateTo, navigation.stopExploration,
+                     navigation.stopLocalization, motion.stopMove):
             try:
                 stop()
             except Exception:
                 pass
     finally:
         motion.stopMove()
+        if old_safety:
+            try:
+                motion.setOrthogonalSecurityDistance(old_safety[0])
+                motion.setTangentialSecurityDistance(old_safety[1])
+                print("[INFO] Distances de sécurité restaurées (%.2f / %.2f m)." % old_safety)
+            except Exception:
+                pass
         print("[OK] Opération terminée.")
 
 

@@ -72,7 +72,10 @@ def main():
 
     print(f"[DEBUG] Grille={width}x{height}, mpp={mpp}, origin=({origin_x:.2f}, {origin_y:.2f})")
 
-    grid = np.array(raw_data, dtype=np.int16).reshape((height, width))
+    # Stockage NAOqi (vérifié avec les lasers) : data est rangé par x -> data[xi * width + yi].
+    # On transpose pour obtenir une image (lignes = y vers le bas, colonnes = x vers la droite).
+    grid = np.array(raw_data, dtype=np.int16).reshape((height, width)).T
+    height, width = grid.shape   # nb de cellules en y (lignes) et en x (colonnes)
     img_bgr = np.zeros((height, width, 3), dtype=np.uint8)
 
     # Convention NAOqi MetricalMap (valeurs observées : 0, 50, 100) :

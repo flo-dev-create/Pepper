@@ -27,6 +27,8 @@ SYS_PYTHON3 = "/usr/bin/python3"
 # Bibliothèque JS QiMessaging servie par le robot (utilisée par le bouton de fermeture)
 QIMESSAGING_JS = "http://198.18.0.1/libs/qimessaging/2/qimessaging.js"
 ROBOT_INTERNAL_HOST = "198.18.0.1"
+# Page affichée sur la tablette quand on ferme la carte : page web du robot
+ROBOT_WEB_PAGE_URL = "http://198.18.0.1/"
 
 
 def load_config():
@@ -85,7 +87,7 @@ def show_on_tablet(tablet, cfg=None, exploring=False):
             js = f.read()
         js = (js.replace("__QIJS__", QIMESSAGING_JS)
                 .replace("__HOST__", ROBOT_INTERNAL_HOST)
-                .replace("__POINT_A__", json.dumps(cfg.get("point_a", [0.0, 0.0, 0.0])))
+                .replace("__CLOSE_URL__", ROBOT_WEB_PAGE_URL)
                 .replace("__POINT_B__", json.dumps(cfg.get("point_b", [1.5, 0.0, 0.0])))
                 .replace("__EXPLORING__", "true" if exploring else "false"))
         # wakeUp() réinitialise la webview de façon asynchrone : on attend qu'il ait fini
@@ -107,6 +109,11 @@ def render_and_show(navigation, tablet, gui=True, load_map=False):
 
     if load_map and map_path:
         print("[INFO] Chargement de la carte : %s" % map_path)
+        for stop in (navigation.stopLocalization, navigation.stopExploration):
+            try:
+                stop()
+            except Exception:
+                pass
         try:
             navigation.loadExploration(str(map_path))
         except Exception as e:
