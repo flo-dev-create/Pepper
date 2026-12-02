@@ -75,13 +75,22 @@ def prepare_robot(motion, posture, life, awareness):
     motion.setAngles(["HeadYaw", "HeadPitch"], [0.0, 0.0], 0.2)
 
 
-def display_map_on_tablet(navigation, tablet):
-    """Rend la carte SLAM (OpenCV/python3) et l'affiche sur la tablette de Pepper."""
+def show_live_map(tablet, cfg=None, exploring=False):
+    """Affiche sur la tablette la carte en temps réel (mise à jour chaque seconde par la page)."""
     try:
-        from view_map import render_and_show
-        render_and_show(navigation, tablet, gui=False, load_map=False)
+        from view_map import show_on_tablet
+        show_on_tablet(tablet, cfg, exploring)
     except Exception as e:
         print("[WARN] Impossible d'afficher la carte sur la tablette : %s" % e)
+
+
+def save_map_png(navigation):
+    """Génère pepper_map.png sur le PC (la tablette a déjà sa vue en direct)."""
+    try:
+        from view_map import render_and_show
+        render_and_show(navigation, None, gui=False, load_map=False)
+    except Exception as e:
+        print("[WARN] Impossible de générer pepper_map.png : %s" % e)
 
 
 def run_mapping(navigation, motion, posture, tts, tablet, battery, radius):
@@ -108,6 +117,9 @@ def run_mapping(navigation, motion, posture, tts, tablet, battery, radius):
         navigation.stopLocalization()
     except Exception:
         pass
+
+    # Vue en direct sur la tablette : la page interroge ALNavigation pendant l'exploration
+    show_live_map(tablet, cfg, exploring=True)
 
     # Lancement du SLAM (bloquant pendant l'exploration)
     error_code = navigation.explore(float(radius))
@@ -136,7 +148,7 @@ def run_mapping(navigation, motion, posture, tts, tablet, battery, radius):
     save_config(cfg)
     print("[OK] Configuration sauvegardée dans %s" % CONFIG_FILE)
 
-    display_map_on_tablet(navigation, tablet)
+    save_map_png(navigation)
     tts.say("Cartographie terminée et enregistrée avec succès.")
 
 
@@ -178,7 +190,7 @@ def record_point_b(navigation, motion, tts):
     tts.say("Le point B est enregistré.")
 
 
-def go_a_to_b(navigation, tts, target_override=None):
+def go_a_to_b(navigation, tts, tablet, target_override=None):
     """Phase 2 : Navigation autonome du Point A vers le Point B."""
     cfg = load_config()
     map_path = cfg.get("map_path")
@@ -202,6 +214,10 @@ def go_a_to_b(navigation, tts, target_override=None):
     print("[NAV] Relocalisation au Point A : %s" % point_a)
     navigation.relocalizeInMap(point_a)
     time.sleep(1.0)
+
+    # Vue en direct sur la tablette (avec le point B réellement visé)
+    live_cfg = dict(cfg, point_a=point_a, point_b=list(point_b))
+    show_live_map(tablet, live_cfg)
 
     # Déplacement vers le Point B
     print("[NAV] Départ vers le Point B : X=%.2fm, Y=%.2fm, Theta=%.2frad..." % (
@@ -272,7 +288,7 @@ def main():
         elif args.record_b:
             record_point_b(navigation, motion, tts)
         elif args.go:
-            go_a_to_b(navigation, tts, target_override=args.coords)
+            go_a_to_b(navigation, tts, tablet, target_override=args.coords)
 
     except KeyboardInterrupt:
         print("\n[STOP] Interruption d'urgence demandée !")

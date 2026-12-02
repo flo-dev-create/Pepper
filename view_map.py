@@ -1,13 +1,12 @@
 #!/usr/bin/env python2
 # -*- coding: utf-8 -*-
-"""Récupère la carte SLAM de Pepper, la rend en PNG (OpenCV / python3) et l'affiche
-sur la tablette du robot et dans une fenêtre interactive sur le PC.
+"""Récupère la carte SLAM de Pepper, la rend en PNG (OpenCV / python3) pour le PC, et
+affiche sur la tablette du robot une carte en temps réel (tablet_live_map.js).
 
 Utilisable seul :   ./env_pepper.sh python2 view_map.py [--no-gui]
 ou importé :        from view_map import render_and_show
 """
 
-import base64
 import json
 import os
 import subprocess
@@ -70,66 +69,33 @@ def dump_map(navigation, cfg):
         json.dump(payload, f)
 
 
-# JS injecté dans la webview : affiche l'image + un bouton X qui ferme la webview.
-# (Webview Android ancienne : ES5 uniquement, pas de fonctions fléchées.)
-TABLET_JS = r"""
-(function () {
-  var b = document.body;
-  b.innerHTML = '';
-  b.style.cssText = 'margin:0;background:#1e140f;display:flex;align-items:center;' +
-                    'justify-content:center;height:100vh;overflow:hidden';
-
-  var img = document.createElement('img');
-  img.style.cssText = 'max-width:100%;max-height:100%;image-rendering:pixelated';
-  img.src = 'data:image/png;base64,__B64__';
-  b.appendChild(img);
-
-  var btn = document.createElement('div');
-  btn.innerHTML = '&#10005;';
-  btn.style.cssText = 'position:fixed;top:16px;right:16px;width:72px;height:72px;' +
-      'border-radius:36px;background:rgba(220,40,40,0.9);color:#fff;font:bold 40px/72px sans-serif;' +
-      'text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.6);z-index:9999';
-  b.appendChild(btn);
-
-  function clearPage() { b.innerHTML = ''; }
-
-  function hideWebview() {
-    try {
-      QiSession(function (session) {
-        session.service('ALTabletService').then(function (t) { t.hideWebview(); }, clearPage);
-      }, clearPage, '__HOST__');
-    } catch (e) { clearPage(); }
-  }
-
-  btn.onclick = function () {
-    btn.style.background = 'rgba(120,20,20,0.9)';
-    if (typeof QiSession === 'function') { hideWebview(); return; }
-    var s = document.createElement('script');
-    s.src = '__QIJS__';
-    s.onload = hideWebview;
-    s.onerror = clearPage;
-    document.head.appendChild(s);
-  };
-})();
-"""
+LIVE_JS_FILE = os.path.join(SCRIPT_DIR, "tablet_live_map.js")
 
 
-def show_on_tablet(tablet):
-    """Ouvre la webview de la tablette et y injecte le PNG (base64) avec un bouton de fermeture."""
+def show_on_tablet(tablet, cfg=None, exploring=False):
+    """Ouvre la webview de la tablette et y injecte la carte en temps réel (tablet_live_map.js).
+
+    La page interroge elle-même ALNavigation chaque seconde : elle continue de se
+    mettre à jour pendant l'exploration / la navigation, même après la fin du script.
+    """
+    if cfg is None:
+        cfg = load_config()
     try:
-        with open(OUTPUT_PNG, "rb") as f:
-            b64 = base64.b64encode(f.read())
-        js = (TABLET_JS.replace("__B64__", b64)
-                       .replace("__HOST__", ROBOT_INTERNAL_HOST)
-                       .replace("__QIJS__", QIMESSAGING_JS))
+        with open(LIVE_JS_FILE, "r") as f:
+            js = f.read()
+        js = (js.replace("__QIJS__", QIMESSAGING_JS)
+                .replace("__HOST__", ROBOT_INTERNAL_HOST)
+                .replace("__POINT_A__", json.dumps(cfg.get("point_a", [0.0, 0.0, 0.0])))
+                .replace("__POINT_B__", json.dumps(cfg.get("point_b", [1.5, 0.0, 0.0])))
+                .replace("__EXPLORING__", "true" if exploring else "false"))
         # wakeUp() réinitialise la webview de façon asynchrone : on attend qu'il ait fini
-        # avant d'ouvrir la webview, sinon la carte injectée est effacée juste après.
+        # avant d'ouvrir la webview, sinon la page injectée est effacée juste après.
         tablet.wakeUp()
         time.sleep(3.0)
         tablet.showWebview()
         time.sleep(2.0)  # laisse la webview se charger avant d'injecter le contenu
         tablet.executeJS(js)
-        print("[OK] Carte affichée sur la tablette (bouton X pour fermer).")
+        print("[OK] Carte en temps réel affichée sur la tablette (bouton X pour fermer).")
     except Exception as e:
         print("[WARN] Erreur affichage tablette : %s" % e)
 
@@ -154,8 +120,8 @@ def render_and_show(navigation, tablet, gui=True, load_map=False):
         print("[ERR] Échec du rendu OpenCV.")
         return False
 
-    if tablet is not None and os.path.exists(OUTPUT_PNG):
-        show_on_tablet(tablet)
+    if tablet is not None:
+        show_on_tablet(tablet, cfg)
 
     if gui:
         print("[PC] Lancement de l'interface interactive OpenCV...")
