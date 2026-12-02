@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 
 import argparse
-import base64
 import json
 import os
 import sys
@@ -13,7 +12,9 @@ ROBOT_IP = "192.168.2.101"
 ROBOT_PORT = 9559
 
 # Fichier local de sauvegarde du chemin de la carte et des coordonnées A / B
-CONFIG_FILE = "map_config.json"
+# (chemin absolu : le script marche quel que soit le dossier courant)
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_config.json")
+MIN_BATTERY = 20  # % en dessous duquel on déconseille l'exploration
 
 
 def load_config():
@@ -30,6 +31,27 @@ def load_config():
 def save_config(cfg):
     with open(CONFIG_FILE, "w") as f:
         json.dump(cfg, f, indent=4)
+
+
+def robot_is_plugged(memory):
+    """True si le câble est branché ou la trappe de charge ouverte : NAOqi bloque alors les roues."""
+    for key in ("BatteryTrapIsOpen", "BatteryPowerPluggedChanged"):
+        try:
+            if memory.getData(key):
+                return True
+        except Exception:
+            pass
+    try:
+        return float(memory.getData("Device/SubDeviceList/Battery/Charge/Sensor/AverageCurrent")) > 0.5
+    except Exception:
+        return False
+
+
+def check_can_move(memory):
+    if robot_is_plugged(memory):
+        print("[ERR] Pepper est branché ou sa trappe de charge est ouverte : roues bloquées par NAOqi.")
+        print("      Débranche le câble, referme la trappe de charge (dos du robot), puis relance.")
+        sys.exit(1)
 
 
 def prepare_robot(motion, posture, life, awareness):
@@ -54,35 +76,29 @@ def prepare_robot(motion, posture, life, awareness):
 
 
 def display_map_on_tablet(navigation, tablet):
-    """Récupère la matrice MetricalMap de Pepper et l'affiche sur sa tablette."""
+    """Rend la carte SLAM (OpenCV/python3) et l'affiche sur la tablette de Pepper."""
     try:
-        import numpy as np
-        import cv2
-
-        result_map = navigation.getMetricalMap()
-        # Structure : [mpp, width, height, [origin_x, origin_y], data]
-        width = result_map[1]
-        height = result_map[2]
-        map_data = result_map[4]
-
-        img = np.array(map_data, dtype=np.uint8).reshape((height, width))
-        # Redimensionnement pour un affichage net sur l'écran de Pepper
-        img_resized = cv2.resize(img, (600, 600), interpolation=cv2.INTER_NEAREST)
-        _, buffer = cv2.imencode(".png", img_resized)
-        b64_img = base64.b64encode(buffer).decode("utf-8")
-
-        tablet.wakeUp()
-        tablet.showImage("data:image/png;base64," + b64_img)
-        print("[OK] Carte SLAM affichée sur la tablette de Pepper.")
-    except ImportError:
-        print("[INFO] (Optionnel) Installe numpy et opencv-python2 pour voir la carte sur la tablette.")
+        from view_map import render_and_show
+        render_and_show(navigation, tablet, gui=False, load_map=False)
     except Exception as e:
         print("[WARN] Impossible d'afficher la carte sur la tablette : %s" % e)
 
 
-def run_mapping(navigation, motion, posture, tts, tablet, radius):
+def run_mapping(navigation, motion, posture, tts, tablet, battery, radius):
     """Phase 1 : Exploration SLAM autour du Point A."""
     cfg = load_config()
+
+    try:
+        charge = battery.getBatteryCharge()
+        print("[INFO] Batterie : %d %%" % charge)
+        if charge < MIN_BATTERY:
+            ans = raw_input("[WARN] Batterie faible (%d %%). Lancer quand même l'exploration ? (o/n) : "
+                            % charge).strip().lower()
+            if ans != "o":
+                print("[STOP] Exploration annulée. Recharge Pepper puis relance.")
+                return
+    except Exception:
+        pass
 
     tts.say("Attention, je vais commencer la cartographie de la zone. Écartez-vous s'il vous plaît.")
     print("\n[SLAM] Démarrage de l'exploration sur un rayon de %.1f mètres..." % radius)
@@ -97,6 +113,12 @@ def run_mapping(navigation, motion, posture, tts, tablet, radius):
     error_code = navigation.explore(float(radius))
     if error_code != 0:
         print("[WARN] Code retour exploration : %s (zone restreinte ou obstacle proche)" % error_code)
+
+    explo_path = navigation.getExplorationPath()
+    print("[INFO] Trajet d'exploration : %d poses enregistrées." % len(explo_path))
+    if len(explo_path) <= 1:
+        print("[WARN] Pepper n'a pratiquement pas bougé pendant l'exploration : vérifie qu'il n'est pas")
+        print("       sur sa base de charge, que la trappe de charge est fermée et que la zone est dégagée.")
 
     # Sauvegarde sur le stockage interne de Pepper
     map_path = navigation.saveExploration()
@@ -229,15 +251,24 @@ def main():
         awareness = ALProxy("ALBasicAwareness", ROBOT_IP, ROBOT_PORT)
         tts = ALProxy("ALTextToSpeech", ROBOT_IP, ROBOT_PORT)
         tablet = ALProxy("ALTabletService", ROBOT_IP, ROBOT_PORT)
+        battery = ALProxy("ALBattery", ROBOT_IP, ROBOT_PORT)
+        memory = ALProxy("ALMemory", ROBOT_IP, ROBOT_PORT)
     except Exception as e:
         print("[ERR] Connexion impossible à Pepper (%s) : %s" % (ROBOT_IP, e))
         sys.exit(1)
+
+    check_can_move(memory)
+
+    try:
+        tts.setLanguage("French")  # sinon les phrases françaises sont lues avec la voix anglaise
+    except Exception as e:
+        print("[WARN] Impossible de passer la voix en français : %s" % e)
 
     try:
         prepare_robot(motion, posture, life, awareness)
 
         if args.map:
-            run_mapping(navigation, motion, posture, tts, tablet, args.radius)
+            run_mapping(navigation, motion, posture, tts, tablet, battery, args.radius)
         elif args.record_b:
             record_point_b(navigation, motion, tts)
         elif args.go:
@@ -245,9 +276,11 @@ def main():
 
     except KeyboardInterrupt:
         print("\n[STOP] Interruption d'urgence demandée !")
-        navigation.stopExploration()
-        navigation.stopLocalization()
-        motion.stopMove()
+        for stop in (navigation.stopExploration, navigation.stopLocalization, motion.stopMove):
+            try:
+                stop()
+            except Exception:
+                pass
     finally:
         motion.stopMove()
         print("[OK] Opération terminée.")
