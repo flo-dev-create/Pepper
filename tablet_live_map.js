@@ -352,6 +352,7 @@
   });
 
   stopBtn.onclick = function () {
+    sendCommand('stop');   // interrompt la boucle d'étapes du script (sinon il repartirait)
     if (nav) { nav.stopNavigateTo(); }
     navMsg = 'Arrêt demandé';
     draw();
@@ -367,7 +368,7 @@
 
   btn.onclick = function () {
     btn.style.background = 'rgba(120,20,20,0.9)';
-    if (moving && nav) { nav.stopNavigateTo(); }
+    if (moving) { sendCommand('stop'); if (nav) { nav.stopNavigateTo(); } }
     stop();
     // Retour à la page web du robot (paramètres de Pepper) servie par son serveur interne
     window.location.href = CLOSE_URL;

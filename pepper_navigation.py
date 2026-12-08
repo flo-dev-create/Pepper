@@ -24,6 +24,11 @@ MIN_BATTERY = 20  # % en dessous duquel on déconseille l'exploration
 SAFETY_ORTHOGONAL = 0.15
 SAFETY_TANGENTIAL = 0.05
 GOAL_TOLERANCE = 0.30  # m : distance à la cible en dessous de laquelle le trajet est réussi
+# Recalage permanent (le carrelage fait glisser les roues -> l'odométrie dérive) :
+NAV_STEP = 0.6           # m : longueur d'une étape de trajet avant de se recaler sur les lasers
+NAV_MAX_STEPS = 20       # nb max d'étapes par trajet
+SETTLE_SAMPLES = 5       # lectures de position (médiane) après chaque étape, une toutes les 0.4 s
+RELOC_LOST = 1.5         # m : au-delà (sur toutes les lectures), Pepper est perdu -> relocalisation forcée
 
 
 def load_config():
@@ -324,39 +329,94 @@ def _fmt_pose(pose):
     return "(%s)" % ", ".join("%.2f" % float(v) for v in pose) if pose else "?"
 
 
-def tablet_go(navigation, tablet, target):
-    """Bouton "Aller ici" : navigation vers la cible choisie sur la tablette (appel depuis Python,
-    qui transmet bien les flottants à navigateToInMap, contrairement à l'appel JS)."""
+def settle_pose(navigation):
+    """Recalage entre deux étapes : Pepper est arrêté, la localisation NAOqi recale en continu
+    l'odométrie (qui glisse sur le carrelage) sur les lasers. On prend plusieurs lectures et on
+    garde la médiane (l'incertitude rapportée est très bruitée dans cette pièce : ne pas s'y fier
+    sur une seule lecture). Si toutes les lectures sont très incertaines, Pepper est perdu :
+    relocalisation forcée autour de la position médiane. Renvoie (pose, incertitude min)."""
+    poses, uncs = [], []
+    for _ in range(SETTLE_SAMPLES):
+        time.sleep(0.4)
+        try:
+            p, u = navigation.getRobotPositionInMap()[:2]
+            poses.append(p)
+            uncs.append(max(u[:2]))
+        except Exception:
+            pass
+    if not poses:
+        return None, None
+    best = poses[uncs.index(min(uncs))]
+    pose = [sorted(p[0] for p in poses)[len(poses) // 2],
+            sorted(p[1] for p in poses)[len(poses) // 2],
+            best[2]]                       # orientation : celle de la lecture la plus sûre
+    if min(uncs) > RELOC_LOST:
+        print("[TABLETTE] Localisation perdue (incertitude %.1f m) : relocalisation forcée." % min(uncs))
+        try:
+            navigation.relocalizeInMap([float(v) for v in pose])
+            time.sleep(1.5)
+        except Exception:
+            pass
+    return pose, min(uncs)
+
+
+def tablet_go(navigation, tablet, target, stop_event):
+    """Bouton "Aller ici" : trajet par petites étapes (NAV_STEP), avec un recalage sur les
+    lasers après chaque étape pour corriger le glissement des roues sur le carrelage.
+    (Appel depuis Python, qui transmet bien les flottants à navigateToInMap.)"""
     tx, ty = float(target[0]), float(target[1])
-    try:
-        start = navigation.getRobotPositionInMap()[0]
-    except Exception:
-        start = None
-    # navigateToInMap doit recevoir [x, y, theta] : avec [x, y] seulement, NAOqi ne va pas
-    # vers la cible (il bouge à peine ou part vers l'origine). Theta = direction du trajet.
-    theta = math.atan2(ty - start[1], tx - start[0]) if start else 0.0
-    target = [tx, ty, theta]
-    print("[TABLETTE] Départ vers (%.2f, %.2f, %.2f)..." % tuple(target))
-    try:
-        code = navigation.navigateToInMap(target)
-    except Exception as e:
-        msg = str(e).strip().splitlines()[-1][:60]
-        print("[TABLETTE] Erreur navigation : %s" % msg)
-        page_js(tablet, "navDone(-1, %s)" % json.dumps("Erreur navigation : " + msg))
+    stop_event.clear()
+    print("[TABLETTE] Départ vers (%.2f, %.2f) par étapes de %.1f m..." % (tx, ty, NAV_STEP))
+    start, unc = settle_pose(navigation)              # position recalée avant de partir
+    if start is None:
+        page_js(tablet, "navDone(-1, %s)" % json.dumps("Pepper non localisé"))
         return
-    try:
-        end, unc = navigation.getRobotPositionInMap()[:2]
-    except Exception:
-        end, unc = None, None
-    # Succès seulement si Pepper est vraiment près de la cible (NAOqi peut répondre 0 sans bouger).
-    dist = math.hypot(end[0] - tx, end[1] - ty) if end else None
-    reached = (code == 0 and dist is not None and dist < GOAL_TOLERANCE)
-    print("[TABLETTE] Trajet %s : départ %s -> cible %s, arrivée %s (à %s m), incertitude %s" % (
-        "OK" if reached else "ÉCHEC (code %s)" % code,
-        _fmt_pose(start), _fmt_pose(target), _fmt_pose(end),
-        "%.2f" % dist if dist is not None else "?", _fmt_pose(unc)))
+    pose, code, dist, fails = start, 0, None, 0
+    for step in range(1, NAV_MAX_STEPS + 1):
+        dist = math.hypot(tx - pose[0], ty - pose[1])
+        if dist < GOAL_TOLERANCE or stop_event.is_set():
+            break
+        # navigateToInMap doit recevoir [x, y, theta] (avec [x, y] seul, NAOqi part vers
+        # l'origine). Étape = au plus NAV_STEP dans la direction de la cible.
+        heading = math.atan2(ty - pose[1], tx - pose[0])
+        d = min(NAV_STEP, dist)
+        wp = [pose[0] + d * math.cos(heading), pose[1] + d * math.sin(heading), heading]
+        if d >= dist:
+            wp = [tx, ty, heading]
+        page_js(tablet, "setInfo(%s)" % json.dumps(
+            "Étape %d : encore %.1f m (recalage entre chaque étape)" % (step, dist)))
+        try:
+            code = navigation.navigateToInMap(wp)
+        except Exception as e:
+            msg = str(e).strip().splitlines()[-1][:60]
+            print("[TABLETTE] Erreur navigation : %s" % msg)
+            page_js(tablet, "navDone(-1, %s)" % json.dumps("Erreur navigation : " + msg))
+            return
+        if stop_event.is_set():
+            break
+        before = pose
+        pose, unc = settle_pose(navigation)           # recalage après l'étape
+        if pose is None:
+            break
+        moved = math.hypot(pose[0] - before[0], pose[1] - before[1])
+        print("[TABLETTE] Étape %d : code %s, position recalée %s, incertitude %.2f m, déplacement %.2f m" % (
+            step, code, _fmt_pose(pose), unc, moved))
+        # Pas de progrès deux fois de suite (obstacle, chemin bloqué) : on abandonne
+        fails = fails + 1 if moved < 0.05 else 0
+        if fails >= 2:
+            break
+
+    if pose is not None:
+        dist = math.hypot(tx - pose[0], ty - pose[1])
+    reached = dist is not None and dist < GOAL_TOLERANCE
+    print("[TABLETTE] Trajet %s : départ %s -> cible (%.2f, %.2f), arrivée %s (à %s m), incertitude %s" % (
+        "OK" if reached else ("ARRÊTÉ" if stop_event.is_set() else "ÉCHEC (code %s)" % code),
+        _fmt_pose(start), tx, ty, _fmt_pose(pose),
+        "%.2f" % dist if dist is not None else "?", "%.2f m" % unc if unc is not None else "?"))
     if reached:
         page_js(tablet, "navDone(0)")
+    elif stop_event.is_set():
+        page_js(tablet, "navDone(1, %s)" % json.dumps("Trajet arrêté"))
     else:
         msg = "Cible non atteinte (code %s, à %s m)" % (code, "%.2f" % dist if dist is not None else "?")
         page_js(tablet, "navDone(%d, %s)" % (int(code) or 1, json.dumps(msg)))
@@ -430,9 +490,24 @@ def tablet_mode(navigation, tts, tablet, memory, radius):
 
     # Commandes des boutons "Aller ici" / "Rescan" : traitées dans la boucle principale
     # (explore() est long et ne doit pas bloquer le thread des événements NAOqi).
+    import threading
     commands = Queue.Queue()
+    stop_event = threading.Event()      # "Stop" sur la tablette : interrompt le trajet par étapes
+    stop_nav = ALProxy("ALNavigation", ROBOT_IP, ROBOT_PORT)
+
+    def on_command(cmd):
+        if cmd == "stop":               # traité tout de suite (la boucle principale est occupée)
+            stop_event.set()
+            try:
+                stop_nav.stopNavigateTo()
+            except Exception:
+                pass
+            print("[TABLETTE] Stop demandé.")
+        else:
+            commands.put(cmd)
+
     cmd_subscriber = session.service("ALMemory").subscriber("PepperMap/Command")
-    cmd_subscriber.signal.connect(commands.put)
+    cmd_subscriber.signal.connect(on_command)
 
     start_heartbeat()                   # active le bouton Rescan sur la page
     show_live_map(tablet, cfg)
@@ -446,7 +521,7 @@ def tablet_mode(navigation, tts, tablet, memory, radius):
         except Queue.Empty:
             continue
         if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "go":
-            tablet_go(navigation, tablet, cmd[1:3])
+            tablet_go(navigation, tablet, cmd[1:3], stop_event)
         elif cmd == "rescan":
             tablet_rescan(navigation, tts, tablet, memory, radius)
         else:
