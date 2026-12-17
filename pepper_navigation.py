@@ -23,6 +23,7 @@ MIN_BATTERY = 20  # % en dessous duquel on déconseille l'exploration
 # reste active. Les valeurs d'origine sont restaurées à la fin du script.
 SAFETY_ORTHOGONAL = 0.15
 SAFETY_TANGENTIAL = 0.05
+FOLLOW_SAFETY = (0.40, SAFETY_TANGENTIAL)  # m : distances de sécurité (devant, côtés) pendant le suivi d'une personne
 GOAL_TOLERANCE = 0.30  # m : distance à la cible en dessous de laquelle le trajet est réussi
 # Recalage permanent (le carrelage fait glisser les roues -> l'odométrie dérive) :
 NAV_STEP = 0.6           # m : longueur d'une étape de trajet avant de se recaler sur les lasers
@@ -86,6 +87,30 @@ def set_safety_distances(motion, orthogonal, tangential):
     print("[INFO] Distance de sécurité : %.2f m devant, %.2f m sur les côtés (avant : %.2f / %.2f)" % (
         motion.getOrthogonalSecurityDistance(), motion.getTangentialSecurityDistance(), old[0], old[1]))
     return old
+
+
+def shutdown_robot(old_safety, retry=30.0):
+    """Arrête les roues et restaure les distances de sécurité en fin de script. Utilise une nouvelle
+    connexion et réessaie : une coupure réseau (câble tiré) ne doit pas laisser Pepper mal réglé."""
+    deadline = time.time() + retry
+    warned = False
+    while True:
+        try:
+            motion = ALProxy("ALMotion", ROBOT_IP, ROBOT_PORT)
+            motion.stopMove()
+            if old_safety:
+                motion.setOrthogonalSecurityDistance(old_safety[0])
+                motion.setTangentialSecurityDistance(old_safety[1])
+                print("[INFO] Distances de sécurité restaurées (%.2f / %.2f m)." % tuple(old_safety))
+            return True
+        except Exception as e:
+            if time.time() > deadline:
+                print("[ERR] Pepper injoignable : roues et distances de sécurité non vérifiées (%s)" % e)
+                return False
+            if not warned:
+                print("[WARN] Connexion à Pepper perdue, nouvel essai pendant %d s..." % retry)
+                warned = True
+            time.sleep(1.0)
 
 
 def prepare_robot(motion, posture, life, awareness):
@@ -419,7 +444,6 @@ def tablet_go(navigation, tablet, target, stop_event):
     lasers après chaque étape pour corriger le glissement des roues sur le carrelage.
     (Appel depuis Python, qui transmet bien les flottants à navigateToInMap.)"""
     tx, ty = float(target[0]), float(target[1])
-    stop_event.clear()
     print("[TABLETTE] Départ vers (%.2f, %.2f) par étapes de %.1f m..." % (tx, ty, NAV_STEP))
     start, unc = settle_pose(navigation)              # position recalée avant de partir
     if start is None:
@@ -476,6 +500,33 @@ def tablet_go(navigation, tablet, target, stop_event):
         page_js(tablet, "navDone(%d, %s)" % (int(code) or 1, json.dumps(msg)))
 
 
+def tablet_follow(motion, tts, tablet, memory, stop_event):
+    """Onglet "Suivi", bouton "Me suivre" : Pepper suit la personne devant lui jusqu'à Stop (voir person_follow.py)."""
+    from person_follow import follow_person
+
+    def finish(msg):
+        print("[SUIVI] %s" % msg.encode("utf-8"))
+        page_js(tablet, "followDone(%s)" % json.dumps(msg))
+
+    if robot_is_plugged(memory):
+        finish(u"Suivi impossible : Pepper branché ou trappe ouverte")
+        return
+    print("[SUIVI] Démarrage...")
+    # Près d'une personne, on reprend la distance d'origine de NAOqi devant ; les côtés restent
+    # réduits, sinon le moindre meuble contre la base bloque aussi les rotations.
+    old_safety = set_safety_distances(motion, FOLLOW_SAFETY[0], FOLLOW_SAFETY[1])
+    try:
+        msg = follow_person(motion, memory, ALProxy("ALPeoplePerception", ROBOT_IP, ROBOT_PORT), tts,
+                            stop_event, lambda: robot_is_plugged(memory),
+                            lambda m: page_js(tablet, "setInfo(%s)" % json.dumps(m)))
+    except Exception as e:
+        print("[ERR] Suivi interrompu : %s" % e)
+        msg = u"Suivi interrompu par une erreur"
+    finally:
+        set_safety_distances(motion, old_safety[0], old_safety[1])
+    finish(msg)
+
+
 def start_heartbeat():
     """Écrit un compteur dans ALMemory chaque seconde (fil séparé, continue pendant explore()) :
     la page tablette n'affiche Rescan que si ce battement de cœur est reçu."""
@@ -497,10 +548,12 @@ def start_heartbeat():
     t.start()
 
 
-def tablet_mode(navigation, tts, tablet, memory, radius):
+def tablet_mode(navigation, motion, tts, tablet, memory, radius):
     """Navigation pilotée depuis la tablette : un appui sur la carte choisit la cible,
     "Aller ici" y envoie Pepper. Chaque cible choisie est enregistrée comme Point B.
-    Bouton "Rescan" : nouvelle carte depuis la position actuelle."""
+    Bouton "Rescan" : nouvelle carte depuis la position actuelle.
+    Onglet "Suivi" : Pepper suit la personne devant lui, en direct et sans la carte."""
+    from person_follow import open_view, close_view
     import qi
     import Queue
 
@@ -558,6 +611,8 @@ def tablet_mode(navigation, tts, tablet, memory, radius):
                 pass
             print("[TABLETTE] Stop demandé.")
         else:
+            if cmd not in ("follow_open", "follow_close"):
+                stop_event.clear()      # ici et pas au départ du trajet : un Stop rapide n'est pas perdu
             commands.put(cmd)
 
     cmd_subscriber = session.service("ALMemory").subscriber("PepperMap/Command")
@@ -569,18 +624,38 @@ def tablet_mode(navigation, tts, tablet, memory, radius):
     tts.say("Touchez la carte sur ma tablette pour choisir où je dois aller.")
     print("[TABLETTE] Touche la carte pour choisir la cible, puis \"Aller ici\".")
     print("[TABLETTE] Bouton \"Rescan\" (double appui) pour refaire la carte.")
+    print("[TABLETTE] Onglet \"Suivi\" : Pepper suit la personne devant lui (sans la carte).")
     print("[TABLETTE] Ctrl+C pour quitter (arrête la navigation et la localisation).")
-    while True:
-        try:
-            cmd = commands.get(timeout=1.0)
-        except Queue.Empty:
-            continue
-        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "go":
-            tablet_go(navigation, tablet, cmd[1:3], stop_event)
-        elif cmd == "rescan":
-            tablet_rescan(navigation, tts, tablet, memory, radius)
-        else:
-            print("[WARN] Commande tablette inconnue : %s" % cmd)
+    people = ALProxy("ALPeoplePerception", ROBOT_IP, ROBOT_PORT)
+    view_open = False                   # onglet Suivi affiché
+    try:
+        while True:
+            try:
+                cmd = commands.get(timeout=1.0)
+            except Queue.Empty:
+                continue
+            if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "go":
+                tablet_go(navigation, tablet, cmd[1:3], stop_event)
+            elif cmd == "rescan":
+                tablet_rescan(navigation, tts, tablet, memory, radius)
+            elif cmd == "follow":
+                tablet_follow(motion, tts, tablet, memory, stop_event)
+                if view_open:
+                    open_view(motion, people)   # le suivi a remis la tête droite
+            elif cmd == "follow_open":
+                view_open = True
+                open_view(motion, people)
+            elif cmd == "follow_close":
+                view_open = False
+                close_view(motion, people)
+            else:
+                print("[WARN] Commande tablette inconnue : %s" % cmd)
+    finally:
+        if view_open:
+            try:
+                close_view(motion, people)
+            except Exception:
+                pass
 
 
 def _sigterm_as_interrupt(signum, frame):
@@ -642,7 +717,7 @@ def main():
         elif args.go:
             go_a_to_b(navigation, tts, tablet, target_override=args.coords)
         elif args.tablet:
-            tablet_mode(navigation, tts, tablet, memory, args.radius)
+            tablet_mode(navigation, motion, tts, tablet, memory, args.radius)
 
     except KeyboardInterrupt:
         print("\n[STOP] Interruption d'urgence demandée !")
@@ -653,14 +728,7 @@ def main():
             except Exception:
                 pass
     finally:
-        motion.stopMove()
-        if old_safety:
-            try:
-                motion.setOrthogonalSecurityDistance(old_safety[0])
-                motion.setTangentialSecurityDistance(old_safety[1])
-                print("[INFO] Distances de sécurité restaurées (%.2f / %.2f m)." % old_safety)
-            except Exception:
-                pass
+        shutdown_robot(old_safety)
         print("[OK] Opération terminée.")
 
 

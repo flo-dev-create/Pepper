@@ -12,6 +12,11 @@
  * "Rescan" (double appui) envoie une commande à pepper_navigation.py --tablet via
  * l'événement ALMemory "PepperMap/Command" ; le script répond via setBusy / setInfo / navDone.
  *
+ * Deux onglets : "Carte" (ci-dessus) et "Suivi" (suivi d'une personne). Le suivi n'utilise pas la
+ * carte : il affiche en direct les personnes vues par Pepper (ALPeoplePerception, via ALMemory).
+ * L'ouverture de l'onglet envoie "follow_open" (le script active la détection), sa fermeture
+ * "follow_close" ; "Me suivre" envoie "follow", et le script répond par followDone.
+ *
  * Webview Android 5.1 : ES5 uniquement (pas de let/const, pas de fonctions fléchées).
  * Les marqueurs __XXX__ sont remplacés côté Python avant l'injection.
  */
@@ -30,9 +35,13 @@
   if (window.__pepperLiveMap) { window.__pepperLiveMap.stop(); }
 
   var running = true;
-  var nav = null, memory = null;
+  var nav = null, memory = null, motion = null;
   var geo = null;            // géométrie du dernier dessin (pour convertir un appui en mètres)
   var moving = false;        // navigation vers la cible en cours
+  var following = false;     // suivi d'une personne en cours (moving est vrai aussi)
+  var view = 'map';          // onglet affiché : 'map' ou 'follow'
+  var seen = {};             // personnes vues : id -> {x, y, t} (repère du robot, en mètres)
+  var followId = -1;         // personne suivie par le script (-1 : aucune)
   var targetChosen = false;  // une cible a été choisie sur la tablette
   var localized = false;     // la localisation tourne (lancée par pepper_navigation.py --tablet)
   var busy = false;          // une commande (rescan) est en cours côté script
@@ -51,9 +60,19 @@
 
   var header = document.createElement('div');
   header.style.cssText = 'position:fixed;left:0;right:0;top:0;height:' + HEADER_H + 'px;' +
-      'background:#0f141e;color:#8cdcf0;font-size:22px;line-height:' + HEADER_H + 'px;padding-left:20px;' +
+      'background:#0f141e;color:#8cdcf0;font-size:22px;line-height:' + HEADER_H + 'px;padding-left:340px;' +
       'white-space:nowrap;overflow:hidden';
   b.appendChild(header);
+
+  function tabButton(label, left) {
+    var d = document.createElement('div');
+    d.textContent = label;
+    d.style.cssText = 'position:fixed;top:0;left:' + left + 'px;width:160px;height:' + HEADER_H + 'px;' +
+        'font:bold 24px/' + HEADER_H + 'px sans-serif;text-align:center;z-index:9999';
+    b.appendChild(d);
+    return d;
+  }
+  var mapTab = tabButton('Carte', 0), followTab = tabButton('Suivi', 160);
 
   var canvas = document.createElement('canvas');
   canvas.style.cssText = 'position:fixed;left:0;top:' + HEADER_H + 'px';
@@ -89,8 +108,15 @@
     return d;
   }
   var rescanBtn = sideButton('Rescan', HEADER_H + 16, 'rgba(60,110,200,0.95)');
+  var followBtn = bigButton('Me suivre', 'rgba(150,80,190,0.95)');
   var goBtn = bigButton('Aller ici', 'rgba(40,170,60,0.95)');
   var stopBtn = bigButton('Stop', 'rgba(220,40,40,0.95)');
+
+  // Messages de l'onglet Suivi (état du suivi, puis ce que Pepper voit)
+  var followText = document.createElement('div');
+  followText.style.cssText = 'position:fixed;left:24px;top:' + (HEADER_H + 24) + 'px;width:340px;' +
+      'color:#fff;font:bold 30px/40px sans-serif;white-space:pre-line;display:none';
+  b.appendChild(followText);
 
   function resize() {
     canvas.width = window.innerWidth;
@@ -106,7 +132,13 @@
     if (lastUpdate) {
       t = pad(lastUpdate.getHours()) + ':' + pad(lastUpdate.getMinutes()) + ':' + pad(lastUpdate.getSeconds());
     }
-    var txt = 'Carte SLAM en direct';
+    if (view === 'follow') {
+      header.textContent = 'Suivi d\'une personne en direct' +
+          (nav && !scriptReady && aliveMisses >= 4 ? ' · --tablet arrêté' : '') +
+          (statusMsg ? ' · ' + statusMsg : '');
+      return;
+    }
+    var txt = 'En direct';
     if (t) { txt += ' · ' + t; }
     if (lastPose) {
       txt += ' · Pepper (' + lastPose[0].toFixed(2) + ' m, ' + lastPose[1].toFixed(2) + ' m)';
@@ -145,6 +177,7 @@
     updateHeader();
     ctx.fillStyle = '#1e140f';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (view === 'follow') { drawFollow(); return; }
     var m = lastMap;
     if (!m) { return; }
 
@@ -215,6 +248,98 @@
     if (lastPose) { marker(lastPose, '#00c8ff', 'Pepper'); }
   }
 
+  // ---------- Onglet Suivi ----------
+  // Vue de dessus dans le sens de la personne face à la tablette : Pepper en haut, la personne
+  // en dessous, et la gauche de Pepper (y > 0) à droite de l'écran.
+  var KEEP_M = 1.0, CHOICE_M = 2.0, RANGE_M = 3.2, HALF_FOV = 0.48;   // voir person_follow.py
+
+  function visiblePeople() {
+    var now = Date.now(), list = [];
+    for (var id in seen) {
+      if (now - seen[id].t < 1200) {
+        list.push({ id: +id, x: seen[id].x, y: seen[id].y,
+                    d: Math.sqrt(seen[id].x * seen[id].x + seen[id].y * seen[id].y) });
+      }
+    }
+    return list.sort(function (p, q) { return p.d - q.d; });
+  }
+
+  function drawFollow() {
+    var cx = canvas.width / 2, cy = 50;
+    var scale = (canvas.height - cy - 150) / RANGE_M;
+    function arc(r, color, label) {
+      ctx.strokeStyle = color; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, r * scale, Math.PI / 2 - HALF_FOV * 1.5, Math.PI / 2 + HALF_FOV * 1.5);
+      ctx.stroke();
+      ctx.fillStyle = color; ctx.font = '20px sans-serif';
+      ctx.fillText(label, cx + Math.sin(HALF_FOV * 1.5) * r * scale + 10, cy + Math.cos(HALF_FOV * 1.5) * r * scale);
+    }
+    ctx.fillStyle = 'rgba(140,220,240,0.12)';            // champ de vision
+    ctx.beginPath(); ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, RANGE_M * scale, Math.PI / 2 - HALF_FOV, Math.PI / 2 + HALF_FOV);
+    ctx.closePath(); ctx.fill();
+    arc(KEEP_M, 'rgba(90,220,120,0.9)', '1 m : distance gardée');
+    arc(CHOICE_M, 'rgba(255,200,0,0.8)', '2 m : limite au départ');
+
+    function dot(x, y, r, color, label) {
+      ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(x, y, r + 3, 0, 2 * Math.PI); ctx.fill();
+      ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fill();
+      ctx.font = 'bold 24px sans-serif'; ctx.fillText(label, x + r + 10, y + 8);
+    }
+    dot(cx, cy, 18, '#00c8ff', 'Pepper');
+    var people = visiblePeople();
+    for (var i = people.length - 1; i >= 0; i--) {
+      var p = people[i], on = following && p.id === followId;
+      dot(cx + p.y * scale, cy + p.x * scale, on ? 24 : 16, on ? '#c46cf0' : '#b8bcc6',
+          (on ? 'Suivi · ' : '') + p.d.toFixed(1) + ' m');
+    }
+
+    var see;
+    if (!scriptReady) { see = 'Lance pepper_navigation.py --tablet'; }
+    else if (!people.length) { see = 'Je ne vois personne : mets-toi devant moi, entre 1 et 2 m.'; }
+    else if (people[0].d > CHOICE_M) { see = 'Personne à ' + people[0].d.toFixed(1) + ' m : approche-toi.'; }
+    else { see = 'Je te vois, à ' + people[0].d.toFixed(1) + ' m.'; }
+    var status = navMsg.replace(/^Suivi : /, '');
+    status = status.charAt(0).toUpperCase() + status.slice(1);
+    followText.textContent = following ? status : see + (status ? '\n\n' + status : '');
+  }
+
+  function pollPeople() {
+    if (!running || view !== 'follow') { return; }
+    function again() { if (running && view === 'follow') { draw(); setTimeout(pollPeople, 250); } }
+    if (!memory) { setTimeout(pollPeople, 500); return; }
+    memory.getData('PeoplePerception/PeopleList').then(function (ids) {
+      ids = ids || [];
+      var keys = ['PepperMap/FollowTarget'];
+      for (var i = 0; i < ids.length; i++) {
+        keys.push('PeoplePerception/Person/' + ids[i] + '/IsVisible');
+        keys.push('PeoplePerception/Person/' + ids[i] + '/PositionInRobotFrame');
+      }
+      memory.getListData(keys).then(function (v) {
+        followId = typeof v[0] === 'number' ? v[0] : -1;
+        var next = {};
+        for (var i = 0; i < ids.length; i++) {
+          var pos = v[2 + 2 * i], old = seen[ids[i]];
+          if (!v[1 + 2 * i] || !pos) { continue; }
+          // Une position qui ne change plus n'est plus mesurée : on garde l'ancienne date
+          next[ids[i]] = { x: pos[0], y: pos[1],
+                           t: (old && old.x === pos[0] && old.y === pos[1]) ? old.t : Date.now() };
+        }
+        seen = next; again();
+      }, again);
+    }, again);
+  }
+
+  function setView(v) {
+    if (v === view || moving || busy) { return; }   // pas de changement d'onglet en mouvement
+    view = v; navMsg = ''; seen = {};
+    sendCommand(v === 'follow' ? 'follow_open' : 'follow_close');
+    updateButtons(); draw();
+    if (v === 'follow') { pollPeople(); }
+  }
+  mapTab.onclick = function () { setView('map'); };
+  followTab.onclick = function () { setView('follow'); };
+
   // ---------- Interrogation de NAOqi ----------
   function onMap(r) {
     // r = [mpp, width, height, [origin_x, origin_y], data]
@@ -247,8 +372,10 @@
     if (v !== null && v !== undefined && v !== lastAlive) { lastAlive = v; aliveMisses = 0; }
     else { aliveMisses++; }
     var ready = aliveMisses < 4;
+    // Script coupé pendant un suivi : plus personne ne pilote les roues, la page les arrête elle-même.
+    if (following && aliveMisses >= 3) { stopWheels(); }
     if (!ready && (busy || moving)) {
-      busy = false; moving = false; navMsg = 'Pas de réponse : lance pepper_navigation.py --tablet';
+      busy = false; moving = false; following = false; navMsg = 'Pas de réponse : lance pepper_navigation.py --tablet';
     }
     if (ready !== scriptReady) { scriptReady = ready; }
     updateButtons();
@@ -264,6 +391,13 @@
         draw();
         if (running) { setTimeout(poll, POLL_MS); }
       }
+    }
+    if (view === 'follow') {   // l'onglet Suivi n'utilise ni la carte ni la localisation
+      pending = 1;
+      if (!memory) { done(); return; }
+      memory.getData('PepperMap/ScriptAlive').then(function (v) { onAlive(v); done(); },
+                                                   function () { onAlive(null); done(); });
+      return;
     }
     nav.getMetricalMap().then(function (r) { onMap(r); statusMsg = ''; done(); },
                               function (e) { statusMsg = 'pas de carte'; done(); });
@@ -281,6 +415,7 @@
   function connect() {
     QiSession(function (session) {
       session.service('ALMemory').then(function (mem) { memory = mem; });
+      session.service('ALMotion').then(function (m) { motion = m; });
       session.service('ALNavigation').then(function (n) {
         nav = n; statusMsg = ''; poll();
       }, function () { statusMsg = 'ALNavigation indisponible'; draw(); });
@@ -293,14 +428,19 @@
 
   // ---------- Choix de la cible et navigation ----------
   function updateButtons() {
-    goBtn.style.display = (!moving && !busy && targetChosen && localized && scriptReady) ? 'block' : 'none';
+    var onMap = view === 'map', idle = scriptReady && !moving && !busy;
+    mapTab.style.background = onMap ? '#2f6fb0' : '#1a2233'; mapTab.style.color = onMap ? '#fff' : '#8a94a6';
+    followTab.style.background = onMap ? '#1a2233' : '#8a4fb0'; followTab.style.color = onMap ? '#8a94a6' : '#fff';
+    followText.style.display = onMap ? 'none' : 'block';
+    goBtn.style.display = (onMap && !moving && !busy && targetChosen && localized && scriptReady) ? 'block' : 'none';
     // Rescan : seulement si le script --tablet écoute (battement de cœur reçu)
-    rescanBtn.style.display = (scriptReady && !moving && !busy) ? 'block' : 'none';
+    rescanBtn.style.display = (onMap && idle) ? 'block' : 'none';
+    followBtn.style.display = (!onMap && idle && motion) ? 'block' : 'none';
     stopBtn.style.display = moving ? 'block' : 'none';
   }
 
   canvas.onclick = function (ev) {
-    if (!geo || moving || stale || busy) { return; }
+    if (view !== 'map' || !geo || moving || stale || busy) { return; }
     var r = canvas.getBoundingClientRect();
     var cx = ev.clientX - r.left, cy = ev.clientY - r.top;
     var m = geo.m;
@@ -351,9 +491,19 @@
     sendCommand('rescan');
   });
 
+  function stopWheels() { if (motion) { motion.stopMove(); } }
+
+  followBtn.onclick = function () {
+    if (moving || busy || !scriptReady || !motion) { return; }
+    moving = true; following = true; followId = -1;
+    navMsg = 'Suivi : démarrage...';
+    updateButtons(); draw();
+    sendCommand('follow');
+  };
+
   stopBtn.onclick = function () {
     sendCommand('stop');   // interrompt la boucle d'étapes du script (sinon il repartirait)
-    if (nav) { nav.stopNavigateTo(); }
+    if (following) { stopWheels(); } else if (nav) { nav.stopNavigateTo(); }
     navMsg = 'Arrêt demandé';
     draw();
   };
@@ -368,7 +518,9 @@
 
   btn.onclick = function () {
     btn.style.background = 'rgba(120,20,20,0.9)';
+    if (following) { stopWheels(); }
     if (moving) { sendCommand('stop'); if (nav) { nav.stopNavigateTo(); } }
+    if (view === 'follow') { sendCommand('follow_close'); }
     stop();
     // Retour à la page web du robot (paramètres de Pepper) servie par son serveur interne
     window.location.href = CLOSE_URL;
@@ -386,23 +538,25 @@
       navMsg = msg || ((code === 0) ? 'Arrivé à la cible' : 'Cible non atteinte (code ' + code + ')');
       updateButtons(); draw();
     },
+    followDone: function (msg) { moving = false; following = false; navMsg = msg; updateButtons(); draw(); },
     setExploring: function () {   // nouvelle exploration : ancienne carte en transparence, trajet effacé
       EXPLORING = true; staleSig = null; stale = false; trail = []; targetChosen = false;
       updateButtons(); draw();
     },
     state: function () {
       return {
-        running: running, connected: !!nav, status: statusMsg, stale: stale,
+        running: running, view: view, people: visiblePeople(), connected: !!nav, status: statusMsg, stale: stale,
         updated: lastUpdate ? lastUpdate.getTime() : null,
         map: lastMap ? [lastMap.w, lastMap.h, lastMap.ox, lastMap.oy] : null,
         known: lastMap ? countKnown(lastMap.data) : null,
         pose: lastPose, trail: trail.length,
-        target: POINT_B, moving: moving, localized: localized, busy: busy, scriptReady: scriptReady,
+        target: POINT_B, moving: moving, following: following, localized: localized, busy: busy, scriptReady: scriptReady,
         navMsg: navMsg, geo: geo ? [geo.scale, geo.offX, geo.offY] : null
       };
     }
   };
   window.onresize = resize;
+  updateButtons();
   resize();
 
   if (typeof QiSession === 'function') {
