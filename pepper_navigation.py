@@ -118,6 +118,60 @@ def show_live_map(tablet, cfg=None, exploring=False):
         print("[WARN] Impossible d'afficher la carte sur la tablette : %s" % e)
 
 
+def page_status(session, timeout=3.0):
+    """Interroge la tablette : "ok" (carte présente), "closed" (fermée avec la croix : page web
+    du robot), "missing" (autre page) ou "silent" (pas de réponse de la webview)."""
+    from view_map import ROBOT_WEB_PAGE_URL
+    tablet = session.service("ALTabletService")
+    answers = []
+
+    def on_js(value):
+        if str(value).startswith("PepperMapCheck:"):
+            answers.append(str(value)[len("PepperMapCheck:"):])
+
+    link = tablet.onJSEvent.connect(on_js)
+    try:
+        tablet.executeJS("ALTabletBinding.raiseEvent('PepperMapCheck:' + "
+                         "(window.__pepperLiveMap ? 'ok' : location.href));")
+        deadline = time.time() + timeout
+        while not answers and time.time() < deadline:
+            time.sleep(0.1)
+    finally:
+        tablet.onJSEvent.disconnect(link)
+    if not answers:
+        return "silent"
+    if answers[0] == "ok":
+        return "ok"
+    # La page web du robot ajoute un suffixe "#/..." ; la page vide après un réveil est sous /apps/.
+    return "closed" if answers[0].split("#")[0] == ROBOT_WEB_PAGE_URL else "missing"
+
+
+def ensure_live_map(session, tablet, cfg, attempts=3):
+    """Vérifie que la carte est vraiment affichée et la renvoie sinon : le réveil de la tablette
+    peut effacer la page après coup. Deux vérifications espacées, car l'effacement est différé."""
+    for attempt in range(1, attempts + 1):
+        status = "silent"
+        for _ in range(2):
+            time.sleep(3.0)
+            try:
+                status = page_status(session)
+            except Exception as e:
+                print("[WARN] Vérification de la tablette impossible : %s" % e)
+                status = "silent"
+            if status != "ok":
+                break
+        if status == "ok":
+            print("[OK] Carte vérifiée sur la tablette.")
+            return True
+        if status == "closed":      # fermée par l'utilisateur : ne pas la rouvrir
+            return True
+        if attempt < attempts:
+            print("[TABLETTE] Carte absente (%s) : renvoi (%d/%d)..." % (status, attempt, attempts - 1))
+            show_live_map(tablet, cfg)
+    print("[WARN] La carte ne s'affiche pas sur la tablette après %d essais." % attempts)
+    return False
+
+
 def save_map_png(navigation):
     """Génère pepper_map.png sur le PC (la tablette a déjà sa vue en direct)."""
     try:
@@ -511,6 +565,7 @@ def tablet_mode(navigation, tts, tablet, memory, radius):
 
     start_heartbeat()                   # active le bouton Rescan sur la page
     show_live_map(tablet, cfg)
+    ensure_live_map(session, tablet, cfg)
     tts.say("Touchez la carte sur ma tablette pour choisir où je dois aller.")
     print("[TABLETTE] Touche la carte pour choisir la cible, puis \"Aller ici\".")
     print("[TABLETTE] Bouton \"Rescan\" (double appui) pour refaire la carte.")
